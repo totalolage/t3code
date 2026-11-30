@@ -48,6 +48,183 @@ const decodeCleanupSession = Schema.decodeUnknownEffect(
 
 const DAY_MS = 86_400_000;
 
+const REPRODUCIBLE_IGNORED_DIRECTORY_NAMES = new Set([
+  "node_modules",
+  ".next",
+  ".turbo",
+  ".nuxt",
+  ".svelte-kit",
+  ".astro",
+  ".vite",
+  ".parcel-cache",
+  ".cache",
+  ".expo",
+  ".gradle",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  "__pycache__",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  "target",
+]);
+
+const MAX_COMPARED_IGNORED_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_COMPARED_IGNORED_ENTRIES = 500;
+
+/**
+ * Whether an ignored path reported by `git ls-files --others --ignored --exclude-standard --directory`
+ * is a known reproducible dependency, build, or cache artifact.
+ */
+export function storageCleanupReproducibleIgnoredPath(entry: string): boolean {
+  const normalized = entry.replaceAll("\\", "/");
+  if (normalized.endsWith("/")) {
+    const trimmed = normalized.slice(0, -1);
+    const name = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+    return REPRODUCIBLE_IGNORED_DIRECTORY_NAMES.has(name);
+  }
+  const name = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return name.endsWith(".tsbuildinfo");
+}
+
+function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < left.byteLength; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when any ignored path in `worktreePath` is neither a known
+ * reproducible build/cache artifact nor an identical copy of the corresponding
+ * path in `projectRoot` (such as `.env*` files copied by `runOnWorktreeCreate`).
+ */
+export const storageCleanupHasBlockingIgnoredPaths = Effect.fn(
+  "StorageCleanup.hasBlockingIgnoredPaths",
+)(function* (input: {
+  readonly worktreePath: string;
+  readonly projectRoot: string;
+  readonly entries: ReadonlyArray<string>;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const resolvedWorktree = path.resolve(input.worktreePath);
+  const resolvedProject = path.resolve(input.projectRoot);
+  const isInside = (root: string, target: string) => {
+    const relative = path.relative(root, target);
+    return (
+      relative !== "" &&
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+    );
+  };
+  let comparedEntries = 0;
+
+  const isIdenticalToProjectCopy = (relativePosixPath: string): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      const trimmed = relativePosixPath.endsWith("/")
+        ? relativePosixPath.slice(0, -1)
+        : relativePosixPath;
+      if (trimmed === "") return false;
+      const segments = trimmed.split("/").filter((segment) => segment !== "");
+      if (segments.some((segment) => segment === "." || segment === "..")) return false;
+
+      const worktreeTarget = path.resolve(resolvedWorktree, ...segments);
+      const projectTarget = path.resolve(resolvedProject, ...segments);
+      if (
+        !isInside(resolvedWorktree, worktreeTarget) ||
+        !isInside(resolvedProject, projectTarget)
+      ) {
+        return false;
+      }
+
+      // Check symlinks first via readLink so we never follow symlinks outside the repo.
+      const worktreeLink = yield* fs.readLink(worktreeTarget).pipe(
+        Effect.asSome,
+        Effect.orElseSucceed(() => Option.none<string>()),
+      );
+      if (Option.isSome(worktreeLink)) {
+        const projectLink = yield* fs.readLink(projectTarget).pipe(
+          Effect.asSome,
+          Effect.orElseSucceed(() => Option.none<string>()),
+        );
+        return Option.isSome(projectLink) && worktreeLink.value === projectLink.value;
+      }
+
+      const projectIsLink = yield* fs.readLink(projectTarget).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (projectIsLink) return false;
+
+      const worktreeStat = yield* fs.stat(worktreeTarget).pipe(
+        Effect.asSome,
+        Effect.orElseSucceed(() => Option.none()),
+      );
+      const projectStat = yield* fs.stat(projectTarget).pipe(
+        Effect.asSome,
+        Effect.orElseSucceed(() => Option.none()),
+      );
+      if (Option.isNone(worktreeStat) || Option.isNone(projectStat)) return false;
+
+      if (worktreeStat.value.type === "File" && projectStat.value.type === "File") {
+        const worktreeSize = Number(worktreeStat.value.size);
+        const projectSize = Number(projectStat.value.size);
+        if (worktreeSize !== projectSize || worktreeSize > MAX_COMPARED_IGNORED_FILE_BYTES) {
+          return false;
+        }
+        const pair = yield* Effect.all([
+          fs.readFile(worktreeTarget),
+          fs.readFile(projectTarget),
+        ]).pipe(
+          Effect.asSome,
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        if (Option.isNone(pair)) return false;
+        return sameBytes(pair.value[0], pair.value[1]);
+      }
+
+      if (worktreeStat.value.type === "Directory" && projectStat.value.type === "Directory") {
+        const children = yield* fs.readDirectory(worktreeTarget).pipe(
+          Effect.asSome,
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        if (Option.isNone(children)) return false;
+        for (const child of children.value) {
+          comparedEntries += 1;
+          if (comparedEntries > MAX_COMPARED_IGNORED_ENTRIES) return false;
+          const childPosix = `${trimmed}/${child}`;
+          const childTarget = path.join(worktreeTarget, child);
+          const childIsDir = yield* fs.stat(childTarget).pipe(
+            Effect.map((stat) => stat.type === "Directory"),
+            Effect.orElseSucceed(() => false),
+          );
+          if (storageCleanupReproducibleIgnoredPath(childIsDir ? `${childPosix}/` : childPosix)) {
+            continue;
+          }
+          if (!(yield* isIdenticalToProjectCopy(childPosix))) return false;
+        }
+        return true;
+      }
+
+      return false;
+    });
+
+  for (const entry of input.entries) {
+    if (entry === "") continue;
+    if (storageCleanupReproducibleIgnoredPath(entry)) continue;
+    comparedEntries += 1;
+    if (comparedEntries > MAX_COMPARED_IGNORED_ENTRIES) return true;
+    const identical = yield* isIdenticalToProjectCopy(entry);
+    if (!identical) return true;
+  }
+  return false;
+});
+
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
   rules.worktreeOnMerge ||
@@ -203,6 +380,24 @@ export const make = Effect.gen(function* () {
     return false;
   });
 
+  const hasBlockingIgnoredFiles = Effect.fn("StorageCleanup.hasBlockingIgnoredFiles")(function* (
+    worktreePath: string,
+    projectRoot: string,
+  ) {
+    const ignored = yield* git.execute({
+      operation: "StorageCleanup.ignoredFiles",
+      cwd: worktreePath,
+      args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+      maxOutputBytes: 64 * 1024,
+    });
+    if (ignored.stdoutTruncated) return true;
+    return yield* storageCleanupHasBlockingIgnoredPaths({
+      worktreePath,
+      projectRoot,
+      entries: ignored.stdout.split("\0"),
+    });
+  });
+
   const cleanWorktrees = Effect.fn("StorageCleanup.cleanWorktrees")(function* (
     serverSettings: ServerSettings,
     now: number,
@@ -280,21 +475,11 @@ export const make = Effect.gen(function* () {
         if (!status.isRepo || status.branch !== thread.branch || status.hasWorkingTreeChanges)
           return;
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
-        const ignored = yield* git.execute({
-          operation: "StorageCleanup.ignoredFiles",
-          cwd: worktreePath,
-          args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-          maxOutputBytes: 64 * 1024,
-        });
-        // Ignored files can contain secrets or local datasets. Dependency installs
-        // are reproducible; every other ignored path prevents automatic removal.
-        if (
-          ignored.stdoutTruncated ||
-          ignored.stdout
-            .split("\0")
-            .some((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry))
-        )
-          return;
+        // Ignored files can contain secrets or local datasets. Reproducible
+        // dependency/build/cache outputs and identical copies of the main
+        // checkout's ignored files (e.g. `.env*` copied by `runOnWorktreeCreate`)
+        // are safe to remove; any other ignored path prevents automatic removal.
+        if (yield* hasBlockingIgnoredFiles(worktreePath, project.workspaceRoot)) return;
         const old =
           !deleted &&
           settings.worktreeAfterDays !== null &&
@@ -399,19 +584,7 @@ export const make = Effect.gen(function* () {
           head.commitSha
         )
           return;
-        const finalIgnored = yield* git.execute({
-          operation: "StorageCleanup.ignoredFiles",
-          cwd: worktreePath,
-          args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-          maxOutputBytes: 64 * 1024,
-        });
-        if (
-          finalIgnored.stdoutTruncated ||
-          finalIgnored.stdout
-            .split("\0")
-            .some((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry))
-        )
-          return;
+        if (yield* hasBlockingIgnoredFiles(worktreePath, project.workspaceRoot)) return;
         const current = resolveWorktreeCleanup(
           yield* settingsService.getSettings,
           thread.projectId,
