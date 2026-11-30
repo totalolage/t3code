@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { it as effectIt } from "@effect/vitest";
 import {
   ProjectId,
   ProviderInstanceId,
@@ -7,10 +8,17 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   storageCleanupActivityAt,
+  storageCleanupHasBlockingIgnoredPaths,
   storageCleanupPullRequestMerged,
+  storageCleanupReproducibleIgnoredPath,
   storageCleanupThreadIdle,
 } from "./storageCleanup.ts";
 
@@ -196,4 +204,206 @@ describe("merged pull request cleanup", () => {
     expect(storageCleanupPullRequestMerged(null, integrated)).toBe(false);
     expect(storageCleanupPullRequestMerged(pullRequest({ state: "open" }), integrated)).toBe(false);
   });
+});
+
+describe("ignored files cleanup gate", () => {
+  it.each([
+    "node_modules/",
+    "apps/web/node_modules/",
+    ".next/",
+    "apps/web/.next/",
+    ".turbo/",
+    "dist/",
+    "packages/shared/dist/",
+    "build/",
+    "out/",
+    "coverage/",
+    ".cache/",
+    "target/",
+    ".vite/",
+    ".nuxt/",
+    ".svelte-kit/",
+    ".astro/",
+    ".parcel-cache/",
+    ".expo/",
+    ".gradle/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    "__pycache__/",
+    "tsconfig.tsbuildinfo",
+    "apps/server/tsconfig.build.tsbuildinfo",
+  ])("treats reproducible build/cache artifact %s as non-blocking", (entry) => {
+    expect(storageCleanupReproducibleIgnoredPath(entry)).toBe(true);
+  });
+
+  it.each([
+    ".env",
+    "apps/web/.env.local",
+    ".opencode/",
+    "data/",
+    "secrets.json",
+    "dist",
+    "node_modules",
+  ])("does not treat %s as a reproducible artifact", (entry) => {
+    expect(storageCleanupReproducibleIgnoredPath(entry)).toBe(false);
+  });
+
+  effectIt.effect(
+    "allows identical setup-copied ignored files and directories while blocking modified or unique ones",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-storage-cleanup-test-" });
+        const projectRoot = path.join(tmpDir, "project");
+        const worktreePath = path.join(tmpDir, "worktree");
+        yield* fs.makeDirectory(path.join(projectRoot, "apps/web"), { recursive: true });
+        yield* fs.makeDirectory(path.join(projectRoot, ".opencode"), { recursive: true });
+        yield* fs.makeDirectory(path.join(worktreePath, "apps/web"), { recursive: true });
+        yield* fs.makeDirectory(path.join(worktreePath, ".opencode"), { recursive: true });
+
+        yield* fs.writeFileString(
+          path.join(projectRoot, ".env"),
+          "DATABASE_URL=postgres://local\n",
+        );
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".env"),
+          "DATABASE_URL=postgres://local\n",
+        );
+        yield* fs.writeFileString(path.join(projectRoot, "apps/web/.env.local"), "API_KEY=abc\n");
+        yield* fs.writeFileString(path.join(worktreePath, "apps/web/.env.local"), "API_KEY=abc\n");
+        yield* fs.writeFileString(
+          path.join(projectRoot, ".opencode/config.json"),
+          '{"mode":"fast"}\n',
+        );
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".opencode/config.json"),
+          '{"mode":"fast"}\n',
+        );
+
+        const check = (entries: ReadonlyArray<string>) =>
+          storageCleanupHasBlockingIgnoredPaths({
+            worktreePath,
+            projectRoot,
+            entries,
+          });
+
+        // Reproducible dirs/files + identical copies are non-blocking.
+        expect(
+          yield* check([
+            "node_modules/",
+            ".turbo/",
+            "apps/web/.next/",
+            "tsconfig.tsbuildinfo",
+            ".env",
+            "apps/web/.env.local",
+            ".opencode/",
+          ]),
+        ).toBe(false);
+
+        // Modified .env blocks cleanup.
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".env"),
+          "DATABASE_URL=postgres://modified\n",
+        );
+        expect(yield* check([".env"])).toBe(true);
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".env"),
+          "DATABASE_URL=postgres://local\n",
+        );
+
+        // Unique ignored file not present in project root blocks cleanup.
+        yield* fs.writeFileString(path.join(worktreePath, ".env.secret"), "TOP_SECRET=1\n");
+        expect(yield* check([".env.secret"])).toBe(true);
+
+        // Extra file inside an ignored directory blocks cleanup.
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".opencode/local-notes.txt"),
+          "private\n",
+        );
+        expect(yield* check([".opencode/"])).toBe(true);
+
+        // Path traversal entries always block cleanup.
+        expect(yield* check(["../project/.env"])).toBe(true);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  effectIt.effect(
+    "allows git worktree remove without --force when only reproducible outputs and identical ignored copies exist",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-storage-cleanup-test-" });
+        const projectRoot = path.join(tmpDir, "repo");
+        const worktreePath = path.join(tmpDir, "wt-feature");
+        yield* fs.makeDirectory(projectRoot, { recursive: true });
+
+        const git = (cwd: string, args: ReadonlyArray<string>) =>
+          spawner.string(ChildProcess.make("git", [...args], { cwd }));
+
+        yield* git(projectRoot, ["init"]);
+        yield* git(projectRoot, ["config", "user.email", "test@example.com"]);
+        yield* git(projectRoot, ["config", "user.name", "Test"]);
+        yield* fs.writeFileString(
+          path.join(projectRoot, ".gitignore"),
+          ".env\n.env.*\n.next/\n.turbo/\ndist/\n*.tsbuildinfo\n.opencode/\n",
+        );
+        yield* git(projectRoot, ["add", ".gitignore"]);
+        yield* git(projectRoot, ["commit", "-m", "initial"]);
+
+        // Setup main checkout ignored files (like runOnWorktreeCreate sources).
+        yield* fs.writeFileString(path.join(projectRoot, ".env"), "SECRET=same\n");
+        yield* fs.makeDirectory(path.join(projectRoot, ".opencode"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(projectRoot, ".opencode/settings.json"),
+          '{"ok":true}\n',
+        );
+
+        yield* git(projectRoot, ["worktree", "add", "-b", "feature", worktreePath]);
+
+        // Simulate runOnWorktreeCreate copies + build outputs in the worktree.
+        yield* fs.writeFileString(path.join(worktreePath, ".env"), "SECRET=same\n");
+        yield* fs.makeDirectory(path.join(worktreePath, ".opencode"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(worktreePath, ".opencode/settings.json"),
+          '{"ok":true}\n',
+        );
+        yield* fs.makeDirectory(path.join(worktreePath, ".next/cache"), { recursive: true });
+        yield* fs.writeFileString(path.join(worktreePath, ".next/cache/build.json"), "{}");
+        yield* fs.makeDirectory(path.join(worktreePath, ".turbo"), { recursive: true });
+        yield* fs.writeFileString(path.join(worktreePath, ".turbo/cache.log"), "ok");
+        yield* fs.makeDirectory(path.join(worktreePath, "dist"), { recursive: true });
+        yield* fs.writeFileString(path.join(worktreePath, "dist/index.js"), "export {};");
+        yield* fs.writeFileString(path.join(worktreePath, "tsconfig.tsbuildinfo"), "{}");
+
+        const ignoredOutput = yield* git(worktreePath, [
+          "ls-files",
+          "--others",
+          "--ignored",
+          "--exclude-standard",
+          "--directory",
+          "-z",
+        ]);
+
+        const blocked = yield* storageCleanupHasBlockingIgnoredPaths({
+          worktreePath,
+          projectRoot,
+          entries: ignoredOutput.split("\0"),
+        });
+        expect(blocked).toBe(false);
+
+        // Verify git worktree remove without --force succeeds with these ignored files present.
+        yield* git(projectRoot, [
+          "-c",
+          "status.showUntrackedFiles=normal",
+          "worktree",
+          "remove",
+          worktreePath,
+        ]);
+        expect(yield* fs.exists(worktreePath)).toBe(false);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
